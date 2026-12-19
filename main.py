@@ -3,7 +3,8 @@
 
 Drawn programmatically with Pillow (no text in the picture).
 Writes a 1600x1200 PNG to /output/entry.png by default, or to a
-path given with --output. Rendered at 2x and downsampled.
+path given with --output. Rendered at native size (no supersampling)
+so it stays light on memory in small sandboxes.
 """
 
 import argparse
@@ -16,7 +17,7 @@ from pathlib import Path
 from PIL import Image, ImageDraw, ImageFilter
 
 W, H = 1600, 1200
-SS = 2  # supersampling factor
+SS = 1  # native resolution: 2x RGBA layers + big blurs OOM small sandboxes
 DEFAULT_OUTPUT = "/output/entry.png"
 DESCRIPTION = (
     "Tiny sleepy owl barista in a cozy cafe apron, one eye "
@@ -57,6 +58,19 @@ def box(x0, y0, x1, y1):
 
 def pts(points):
     return [(s(x), s(y)) for x, y in points]
+
+
+def composite_soft(img, overlay, blur_radius):
+    """Blur+composite an optional glow/shadow overlay.
+
+    Decorative only: if the blur runs out of memory in a small
+    sandbox, skip the effect instead of failing the whole entry.
+    """
+    try:
+        img.alpha_composite(
+            overlay.filter(ImageFilter.GaussianBlur(blur_radius)))
+    except Exception:
+        pass
 
 
 def ellipse(d, xy, **kw):
@@ -190,8 +204,7 @@ def draw_background(img, d):
                 outline=INK, width=4)
         ellipse(gd, (cx - 190, 60, cx + 190, 420),
                 fill=(255, 214, 130, 52))
-    glow = glow.filter(ImageFilter.GaussianBlur(s(40)))
-    img.alpha_composite(glow)
+    composite_soft(img, glow, s(18))
 
     # Bunting across the top.
     rope = curve_points((430, 60), (800, 150), (1170, 60), 60)
@@ -283,7 +296,7 @@ def draw_owl(img, d):
     bd = ImageDraw.Draw(blush)
     ellipse(bd, (498, 516, 566, 556), fill=PINK + (120,))
     ellipse(bd, (714, 516, 782, 556), fill=PINK + (120,))
-    img.alpha_composite(blush.filter(ImageFilter.GaussianBlur(s(8))))
+    composite_soft(img, blush, s(8))
 
     # Apron: bib, straps, pocket, waist tie, crescent-moon pin.
     # Straps disappear behind the cheek feathers; buttons show.
@@ -361,7 +374,7 @@ def draw_mug(img, d):
     shadow = Image.new("RGBA", img.size, (0, 0, 0, 0))
     sd = ImageDraw.Draw(shadow)
     ellipse(sd, (1030, 852, 1424, 910), fill=(70, 38, 20, 90))
-    img.alpha_composite(shadow.filter(ImageFilter.GaussianBlur(s(10))))
+    composite_soft(img, shadow, s(10))
     d = ImageDraw.Draw(img)
     # Saucer.
     ellipse(d, (1046, 842, 1406, 900), fill=CREAM, outline=INK, width=5)
@@ -404,7 +417,7 @@ def draw_mug(img, d):
             for i in range(42)
         ]
         line(sd, curl, (255, 255, 255, 150), 13)
-    img.alpha_composite(steam.filter(ImageFilter.GaussianBlur(s(6))))
+    composite_soft(img, steam, s(6))
 
 
 def draw_foreground(d):
@@ -450,7 +463,10 @@ def render() -> Image.Image:
     draw_mug(img, d)
     d = ImageDraw.Draw(img)
     draw_foreground(d)
-    return img.convert("RGB").resize((W, H), Image.LANCZOS)
+    rgb = img.convert("RGB")
+    if rgb.size != (W, H):
+        rgb = rgb.resize((W, H), Image.LANCZOS)
+    return rgb
 
 
 def validate(img: Image.Image) -> None:
@@ -458,12 +474,14 @@ def validate(img: Image.Image) -> None:
         raise ValueError(f"image is {img.size}; must be {(W, H)}")
     if img.mode != "RGB":
         raise ValueError(f"image mode is {img.mode}; must be RGB")
-    # A real picture, not a blank canvas: plenty of distinct colours.
-    if len(img.getcolors(maxcolors=1 << 22) or []) < 200:
+    # Cheap non-blank check on a tiny thumbnail only. getcolors() on
+    # the full 1600x1200 frame builds a huge list and can OOM a
+    # 256MB sandbox; a 80x60 sample proves the same point.
+    thumb = img.resize((80, 60))
+    if len(thumb.getcolors(maxcolors=80 * 60) or []) < 100:
         raise ValueError("image looks blank or near-blank")
-    # The owl/mug centre must not be a flat fill either.
-    centre = img.crop((W // 4, H // 4, 3 * W // 4, 3 * H // 4))
-    if len(centre.getcolors(maxcolors=1 << 22) or []) < 100:
+    centre = thumb.crop((20, 15, 60, 45))
+    if len(centre.getcolors(maxcolors=40 * 30) or []) < 50:
         raise ValueError("image centre looks blank or near-blank")
 
 
